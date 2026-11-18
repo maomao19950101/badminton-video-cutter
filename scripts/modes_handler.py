@@ -89,10 +89,11 @@ def generate_vertical_clip(
         f"crop=trunc(min(iw\\,ih*{ratio_w}/{ratio_h})/2)*2:"
         f"trunc(min(ih\\,iw*{ratio_h}/{ratio_w})/2)*2"
     )
+    v_enc = ["-c:v", "h264_videotoolbox", "-q:v", "65", "-pix_fmt", "yuv420p"] if sys.platform == "darwin" else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p"]
     run_media_export(
         ffmpeg_bin,
         ["-i", in_path, "-vf", f"{crop},scale={target_w}:{target_h},setsar=1",
-         "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+         *v_enc,
          "-c:a", "copy", "-movflags", "+faststart"],
         out_path,
     )

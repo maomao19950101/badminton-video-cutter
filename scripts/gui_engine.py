@@ -43,6 +43,7 @@ from badminton_cutter import (
     fast_camera_match_window,
     format_time_zh,
     generate_broadcast_hud,
+    open_video_capture,
     generate_gif,
     generate_slowmo_replay,
     get_video_duration,
@@ -596,8 +597,8 @@ def analyze_video_file(
     cap = None
     fps = 0.0
     if HAS_CV2:
-        cap = cv2.VideoCapture(vpath)
-        fps = cap.get(cv2.CAP_PROP_FPS)
+        cap = open_video_capture(vpath)
+        fps = cap.get(cv2.CAP_PROP_FPS) if cap is not None else 0.0
         _MOTION_CACHE.clear()
 
     try:
@@ -661,23 +662,15 @@ def analyze_video_file(
 
             if valid_rallies:
                 prev_r = valid_rallies[-1]
-                turnaround = s_cut - prev_r["e_cut"]
-                hit_gap = r_peaks[0][0] - prev_r["peaks"][-1][0]
-                if turnaround < 3.0:
-                    prev_had_smash = any(
-                        prev_r["peaks"][k][1] >= 4.5e7
-                        for k in range(
-                            max(0, len(prev_r["peaks"]) - 2), len(prev_r["peaks"])
-                        )
-                    )
-                    if hit_gap <= 2.20 and not (
-                        prev_had_smash and prev_r["peaks"][-1][1] >= 2.0e7
-                    ):
-                        prev_r["e_cut"] = e_cut
-                        prev_r["dur"] = prev_r["e_cut"] - prev_r["s_cut"]
-                        prev_r["peaks"].extend(r_peaks)
-                        continue
-                    elif turnaround < 0.50 and hit_gap < 2.50:
+                # Boundary clamping: if dead-ball buffer overlaps with the next serve setup, resolve at midpoint
+                # without gluing separate rallies together into monster clips (v1.9.1)
+                if s_cut < prev_r["e_cut"]:
+                    mid_t = round((prev_r["e_cut"] + s_cut) / 2.0, 2)
+                    prev_r["e_cut"] = mid_t
+                    prev_r["dur"] = round(prev_r["e_cut"] - prev_r["s_cut"], 2)
+                    s_cut = mid_t
+                    dur = round(e_cut - s_cut, 2)
+                    if dur < 4.0:
                         continue
 
             valid_rallies.append(
