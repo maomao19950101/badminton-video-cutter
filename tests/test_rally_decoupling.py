@@ -738,6 +738,82 @@ class TestRallyDecoupling(unittest.TestCase):
             )
         self.assertFalse(is_real, "Clusters violating physical shuttle flight time must be rejected")
 
+    def test_rule1_prior_smash_does_not_bypass_rule2_intermission_break(self):
+        """
+        Tests that even when a smash happened within the previous 4 strokes,
+        Rule 2 still decouples an inter-point break >= 2.10s with pre-serve stillness.
+        """
+        peaks = [
+            (8.0, 1.8e7), (9.5, 2.0e7), (10.8, 2.0e7), (12.0, 4.5e7), (13.0, 1.8e7), (13.6, 1.5e7),
+            # 2.35s break after prior smash at 12.0 -> next rally starts at 15.95
+            (15.95, 1.2e7), (17.20, 2.2e7), (18.40, 2.0e7), (19.60, 2.5e7), (20.80, 1.8e7), (22.00, 1.6e7),
+        ]
+
+        def mock_motion(cap, fps, t_sec, vpath=None, ffmpeg_bin=None):
+            if t_sec < 7.6 or (14.4 <= t_sec <= 15.5):
+                return (5.0, 5.2, 4.8, 0.8, 3.0)
+            return (18.0, 19.0, 17.0, 1.0, 4.0)
+
+        with patch("badminton_cutter.sample_instant_motion", side_effect=mock_motion):
+            rallies = extract_multi_shot_rallies(peaks, v_dur=60.0, min_hits=5, vpath="/dummy/video.mp4")
+        self.assertEqual(len(rallies), 2)
+        self.assertAlmostEqual(rallies[0]["last_hit"], 13.6, places=2)
+        self.assertAlmostEqual(rallies[1]["first_hit"], 15.95, places=2)
+
+    def test_visual_intermission_splits_long_glued_cluster(self):
+        """
+        Tests that when adjacent-court audio bleeds across a multi-second break
+        (all gaps < 1.80s over > 26s), sustained dormant court motion splits the rallies.
+        """
+        peaks = [(10.0 + i * 1.15, 2.0e7 if i % 2 == 0 else 1.2e7) for i in range(36)]
+
+        def mock_motion(cap, fps, t_sec, vpath=None, ffmpeg_bin=None):
+            if 24.0 <= t_sec <= 29.0:
+                return (4.2, 4.0, 4.4, 0.6, 2.5)
+            return (19.0, 20.0, 18.0, 1.0, 4.0)
+
+        with patch("badminton_cutter.sample_instant_motion", side_effect=mock_motion):
+            rallies = extract_multi_shot_rallies(peaks, v_dur=100.0, min_hits=5, vpath="/dummy/video.mp4")
+        self.assertEqual(len(rallies), 2)
+        self.assertLessEqual(rallies[0]["last_hit"], 24.0)
+        self.assertGreaterEqual(rallies[1]["first_hit"], 29.0)
+
+    def test_diagonal_left_court_roi_captures_shifted_far_players(self):
+        import numpy as np
+        from badminton_cutter import compute_perspective_court_motion, calibrate_court_roi
+
+        diff = np.zeros((360, 640), dtype=np.float32)
+        # Left-diagonal far court activity (X=0.14..0.35, Y=0.37..0.51) & near court (X=0.16..0.52, Y=0.59..0.83)
+        diff[132:182, 90:225] = 30.0
+        diff[212:300, 105:330] = 35.0
+        # Centered ROI misses shifted far court completely -> low far_m
+        default_m = compute_perspective_court_motion(diff)
+        self.assertLess(default_m[1], 1.5)
+
+        class FakeCap:
+            def __init__(self, f1, f2):
+                self.frames = [f1, f2]
+                self.idx = 0
+            def set(self, *args):
+                self.idx = 0
+            def grab(self):
+                return True
+            def read(self):
+                f = self.frames[min(self.idx, 1)]
+                self.idx += 1
+                return True, f
+
+        f1 = np.zeros((360, 640, 3), dtype=np.uint8)
+        f2 = f1.copy()
+        f2[132:182, 90:225] = 40
+        f2[212:300, 105:330] = 40
+        roi = calibrate_court_roi(FakeCap(f1, f2), 30.0, 60.0)
+        self.assertTrue(roi["calibrated"])
+        self.assertEqual(roi["layout"], "left_diagonal")
+        cal_m = compute_perspective_court_motion(diff, roi_config=roi)
+        self.assertGreater(cal_m[1], 15.0)
+        self.assertGreater(cal_m[2], 13.0)
+
 
 if __name__ == "__main__":
     unittest.main()

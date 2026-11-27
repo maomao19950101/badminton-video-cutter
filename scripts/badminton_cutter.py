@@ -35,24 +35,28 @@ except ImportError:
 def open_video_capture(vpath):
     """
     Opens video capture with Apple Silicon hardware decode (AVFoundation)
-    when running on macOS, delivering a 5.7x acceleration over software avcodec.
+    when running on macOS for standard MP4/MOV containers, using OpenCV's
+    FFmpeg backend directly for proxy containers such as `.lrv`.
     """
-    if HAS_CV2 and sys.platform == "darwin" and hasattr(cv2, "CAP_AVFOUNDATION"):
+    ext = os.path.splitext(str(vpath))[1].lower()
+    if HAS_CV2 and sys.platform == "darwin" and hasattr(cv2, "CAP_AVFOUNDATION") and ext in (".mp4", ".mov", ".m4v"):
         c = cv2.VideoCapture(vpath, cv2.CAP_AVFOUNDATION)
         if c.isOpened():
             return c
+        c.release()
     if HAS_CV2:
         return cv2.VideoCapture(vpath)
     return None
 
 from modes_handler import (
     generate_condensed_reel,
+    h264_encoder_args,
     run_media_export,
     VIDEO_EXTENSIONS,
     PLAYER_QUADRANTS,
 )
 
-__version__ = "1.9.0"
+__version__ = "1.9.1"
 
 
 def resolve_ffmpeg_bin():
@@ -128,6 +132,66 @@ def get_video_duration(vpath, ffmpeg_bin=DEFAULT_FFMPEG):
     return 0.0
 
 
+def find_matching_proxy(vpath, ffmpeg_bin=DEFAULT_FFMPEG, explicit_proxy=None):
+    """
+    Locate a time-aligned low-res proxy video (such as Insta360 Ace Pro 2 `LRV_*.lrv`)
+    for faster audio extraction and optical court-motion scanning, while keeping
+    exports pointed at the original full-resolution video.
+    Returns `os.path.abspath(proxy_path)` or `None`.
+    """
+    src = os.path.abspath(vpath)
+    if explicit_proxy:
+        cand = os.path.abspath(explicit_proxy)
+        if not os.path.isfile(cand):
+            raise ValueError(f"指定的代理视频不存在: {explicit_proxy}")
+        candidates = [cand]
+    else:
+        src_dir = os.path.dirname(src)
+        base = os.path.basename(src)
+        stem, _ = os.path.splitext(base)
+        lower_base = base.lower()
+        name_candidates = []
+        if lower_base.startswith("pro_vid_"):
+            rest = os.path.splitext(base[8:])[0]
+            name_candidates.extend([f"PRO_LRV_{rest}.lrv", f"PRO_LRV_{rest}.mp4", f"LRV_{rest}.lrv"])
+        elif lower_base.startswith("vid_"):
+            rest = os.path.splitext(base[4:])[0]
+            name_candidates.extend([f"LRV_{rest}.lrv", f"LRV_{rest}.mp4"])
+        name_candidates.extend([f"{stem}.lrv", f"{stem}_lrv.lrv", f"{stem}_proxy.mp4", f"{stem}_lrv.mp4"])
+        existing_lower = {}
+        try:
+            for entry in os.listdir(src_dir):
+                existing_lower[entry.lower()] = os.path.join(src_dir, entry)
+        except OSError:
+            return None
+        candidates = []
+        seen = set()
+        for name in name_candidates:
+            hit = existing_lower.get(name.lower())
+            if hit and os.path.abspath(hit) != src and hit not in seen:
+                seen.add(hit)
+                candidates.append(os.path.abspath(hit))
+
+    if not candidates:
+        return None
+    src_dur = get_video_duration(src, ffmpeg_bin)
+    if src_dur <= 1.0:
+        return None
+    from input_check import check_input_ready
+    for cand in candidates:
+        if not os.path.isfile(cand) or os.path.getsize(cand) <= 1024:
+            continue
+        ready, _ = check_input_ready(cand, ffmpeg_bin, require_audio=True)
+        if not ready:
+            continue
+        proxy_dur = get_video_duration(cand, ffmpeg_bin)
+        if proxy_dur > 1.0 and abs(proxy_dur - src_dur) <= 0.35:
+            return cand
+    if explicit_proxy:
+        raise ValueError(f"指定的代理视频时长或音视频流与源视频不匹配: {explicit_proxy}")
+    return None
+
+
 def detect_hits(wav_path, th_val=5.0e6, ratio_th=3.0, soft_th=4.2e6, soft_ratio=20.0):
     """Find candidate strikes from high-frequency acoustic transients."""
     with wave.open(wav_path, "rb") as w:
@@ -171,28 +235,176 @@ def detect_hits(wav_path, th_val=5.0e6, ratio_th=3.0, soft_th=4.2e6, soft_ratio=
     return peaks
 
 
-def compute_perspective_court_motion(d):
+DEFAULT_COURT_ROI = {
+    "far_y": (0.40, 0.58),
+    "far_x": (0.38, 0.57),
+    "near_y": (0.58, 0.86),
+    "near_x": (0.26, 0.72),
+    "border_l": 0.14,
+    "border_r": 0.86,
+    "border_b": 0.84,
+    "top_h": 0.18,
+    "calibrated": False,
+    "layout": "centered",
+}
+
+_COURT_ROI_REGISTRY = {}
+
+
+def set_video_court_roi(key, roi_config):
+    if key is None:
+        return
+    if roi_config is None:
+        _COURT_ROI_REGISTRY.pop(key, None)
+    else:
+        _COURT_ROI_REGISTRY[key] = roi_config
+
+
+def compute_perspective_court_motion(d, roi_config=None):
     """
     Perspective Trapezoid Court Mask & 3-Zone Boundary Corridor Analysis:
-    In wide-angle baseline camera views across multi-court gyms, the active court
-    forms a perspective trapezoid:
-      - Far half-court & net zone: Y in [0.40 H, 0.58 H], X in [0.38 W, 0.57 W]
-        (strictly between the two net posts, masking out adjacent left/right courts)
-      - Near half-court zone: Y in [0.58 H, 0.86 H], X in [0.26 W, 0.72 W]
+    Defaults to a centered wide-angle baseline camera view, and supports
+    auto-calibrated diagonal court ROIs so angled court placements (e.g.
+    far court shifted left/right with adjacent court next to it) are measured
+    on the target court instead of an empty alley or neighboring court.
     Returns: (our_m, far_m, near_m, top_d, b_max)
     """
+    roi = roi_config or DEFAULT_COURT_ROI
     sh, sw = d.shape
-    top_d = float(np.mean(d[:int(sh * 0.18), :]))
-    far_roi = d[int(sh * 0.40):int(sh * 0.58), int(sw * 0.38):int(sw * 0.57)]
-    near_roi = d[int(sh * 0.58):int(sh * 0.86), int(sw * 0.26):int(sw * 0.72)]
-    far_m = float(np.mean(far_roi))
-    near_m = float(np.mean(near_roi))
+    top_d = float(np.mean(d[:int(sh * roi["top_h"]), :]))
+    fy1, fy2 = roi["far_y"]
+    fx1, fx2 = roi["far_x"]
+    ny1, ny2 = roi["near_y"]
+    nx1, nx2 = roi["near_x"]
+    far_roi = d[int(sh * fy1):int(sh * fy2), int(sw * fx1):int(sw * fx2)]
+    near_roi = d[int(sh * ny1):int(sh * ny2), int(sw * nx1):int(sw * nx2)]
+    far_m = float(np.mean(far_roi)) if far_roi.size else 0.0
+    near_m = float(np.mean(near_roi)) if near_roi.size else 0.0
     our_m = 0.45 * far_m + 0.55 * near_m
-    b_l = float(np.mean(d[:, :int(sw * 0.14)]))
-    b_r = float(np.mean(d[:, int(sw * 0.86):]))
-    b_b = float(np.mean(d[int(sh * 0.84):, :]))
+    b_l = float(np.mean(d[:, :int(sw * roi["border_l"])])) if roi["border_l"] > 0 else 0.0
+    b_r = float(np.mean(d[:, int(sw * roi["border_r"]):])) if roi["border_r"] < 1.0 else 0.0
+    b_b = float(np.mean(d[int(sh * roi["border_b"]):, :])) if roi["border_b"] < 1.0 else 0.0
     b_max = max(b_l, b_r, b_b)
     return our_m, far_m, near_m, top_d, b_max
+
+
+def calibrate_court_roi(cap, fps, dur, stable_start=0.0, unstable_end=None):
+    """
+    Samples active motion maps across the match window to detect angled/offset
+    court placements (such as baseline cameras angled toward left/right courts)
+    while keeping centered wide-angle courts on `DEFAULT_COURT_ROI`.
+    """
+    if cap is None or fps <= 0 or not HAS_CV2:
+        return dict(DEFAULT_COURT_ROI)
+    w_start = min(max(10.0, stable_start + 8.0), max(2.0, dur * 0.25))
+    w_end = min(dur - 2.0, (unstable_end if unstable_end is not None else dur) - 5.0)
+    if w_end - w_start < 15.0:
+        w_start = max(2.0, stable_start + 5.0)
+    if w_end - w_start < 15.0:
+        return dict(DEFAULT_COURT_ROI)
+
+    pts = np.linspace(w_start, w_end, 24)
+    accum = None
+    used = 0
+    for pt in pts:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, int(pt * fps)))
+        ret1, f1 = cap.read()
+        for _ in range(3):
+            cap.grab()
+        ret2, f2 = cap.read()
+        if not (ret1 and ret2):
+            continue
+        g1 = cv2.cvtColor(cv2.resize(f1, (640, 360)), cv2.COLOR_BGR2GRAY)
+        g2 = cv2.cvtColor(cv2.resize(f2, (640, 360)), cv2.COLOR_BGR2GRAY)
+        diff = cv2.absdiff(g1, g2).astype(np.float32)
+        if float(np.mean(diff[:65, :])) > 7.5 or float(np.mean(diff)) < 1.8:
+            continue
+        diff[diff < 12.0] = 0.0
+        accum = diff if accum is None else (accum + diff)
+        used += 1
+
+    if accum is None or used < 3:
+        return dict(DEFAULT_COURT_ROI)
+
+    accum /= float(used)
+    sh, sw = accum.shape
+    far_band = accum[int(sh * 0.36):int(sh * 0.54), :]
+    near_band = accum[int(sh * 0.54):int(sh * 0.86), :]
+
+    far_center = float(np.mean(far_band[:, int(sw * 0.38):int(sw * 0.57)]))
+    far_left = float(np.mean(far_band[:, int(sw * 0.14):int(sw * 0.38)]))
+    far_right = float(np.mean(far_band[:, int(sw * 0.62):int(sw * 0.86)]))
+    far_bridge_l = float(np.mean(far_band[:, int(sw * 0.28):int(sw * 0.42)]))
+    far_bridge_r = float(np.mean(far_band[:, int(sw * 0.56):int(sw * 0.70)]))
+
+    near_left = float(np.mean(near_band[:, int(sw * 0.12):int(sw * 0.50)]))
+    near_right = float(np.mean(near_band[:, int(sw * 0.50):int(sw * 0.88)]))
+    near_main = float(np.mean(near_band[:, int(sw * 0.20):int(sw * 0.70)]))
+
+    valley_right_far = float(np.mean(far_band[:, int(sw * 0.70):int(sw * 0.80)]))
+    valley_left_far = float(np.mean(far_band[:, int(sw * 0.16):int(sw * 0.26)]))
+    core_far = float(np.mean(far_band[:, int(sw * 0.18):int(sw * 0.54)]))
+    core_court = float(np.mean(accum[int(sh * 0.40):int(sh * 0.80), int(sw * 0.24):int(sw * 0.66)]))
+
+    # Case 1: Shifted far-left diagonal court (center gap near [0.38..0.57] is mostly empty)
+    if (
+        far_left > max(3.0, 1.30 * far_center)
+        and far_center < 0.45 * far_left
+        and near_left >= 0.68 * max(1e-6, near_right)
+    ):
+        return {
+            "far_y": (0.36, 0.53),
+            "far_x": (0.14, 0.48),
+            "near_y": (0.50, 0.86),
+            "near_x": (0.12, 0.72),
+            "border_l": 0.07,
+            "border_r": 0.86,
+            "border_b": 0.86,
+            "top_h": 0.18,
+            "calibrated": True,
+            "layout": "left_diagonal",
+        }
+    # Case 2: Wide baseline court slightly angled left (Court X=0.14..0.54 far, 0.16..0.72 near, far aisle divider ~0.70..0.80)
+    if (
+        far_left >= 0.70 * max(1e-6, far_center)
+        and far_bridge_l >= 0.65 * max(1e-6, far_center)
+        and near_main > 2.5
+        and valley_right_far <= 0.80 * max(1e-6, core_far)
+        and far_left > 1.20 * max(1e-6, valley_right_far)
+    ):
+        return {
+            "far_y": (0.37, 0.53),
+            "far_x": (0.14, 0.54),
+            "near_y": (0.53, 0.86),
+            "near_x": (0.16, 0.72),
+            "border_l": 0.06,
+            "border_r": 0.94,
+            "border_b": 0.86,
+            "top_h": 0.18,
+            "active_scale": 0.78,
+            "calibrated": True,
+            "layout": "left_wide",
+        }
+    # Case 3: Shifted far-right diagonal court only when left is empty/valley and near court sits predominantly right
+    if (
+        far_right > max(3.0, 1.35 * far_center)
+        and far_left < 0.60 * max(1e-6, far_center)
+        and near_right >= 1.65 * max(1e-6, near_left)
+        and valley_left_far <= 0.55 * max(1e-6, core_court)
+    ):
+        return {
+            "far_y": (0.36, 0.53),
+            "far_x": (0.52, 0.86),
+            "near_y": (0.50, 0.86),
+            "near_x": (0.28, 0.88),
+            "border_l": 0.14,
+            "border_r": 0.93,
+            "border_b": 0.86,
+            "top_h": 0.18,
+            "calibrated": True,
+            "layout": "right_diagonal",
+        }
+    return dict(DEFAULT_COURT_ROI)
 
 
 _MOTION_CACHE = {}
@@ -208,7 +420,9 @@ def sample_instant_motion(cap, fps, t_sec, vpath=None, ffmpeg_bin=DEFAULT_FFMPEG
     if t_sec < 0:
         return None
     v_id = vpath if vpath else (id(cap) if cap is not None else "default")
-    cache_key = (v_id, round(t_sec, 2))
+    roi_cfg = _COURT_ROI_REGISTRY.get(v_id) or (_COURT_ROI_REGISTRY.get(id(cap)) if cap is not None else None)
+    roi_key = roi_cfg.get("layout", "default") if roi_cfg else "default"
+    cache_key = (v_id, roi_key, round(t_sec, 2))
     if cache_key in _MOTION_CACHE:
         return _MOTION_CACHE[cache_key]
 
@@ -221,7 +435,7 @@ def sample_instant_motion(cap, fps, t_sec, vpath=None, ffmpeg_bin=DEFAULT_FFMPEG
         if ret1 and ret2:
             g1 = cv2.cvtColor(cv2.resize(f1, (640, 360)), cv2.COLOR_BGR2GRAY)
             g2 = cv2.cvtColor(cv2.resize(f2, (640, 360)), cv2.COLOR_BGR2GRAY)
-            res = compute_perspective_court_motion(cv2.absdiff(g1, g2))
+            res = compute_perspective_court_motion(cv2.absdiff(g1, g2), roi_config=roi_cfg)
             _MOTION_CACHE[cache_key] = res
             return res
 
@@ -244,7 +458,7 @@ def sample_instant_motion(cap, fps, t_sec, vpath=None, ffmpeg_bin=DEFAULT_FFMPEG
             f1 = buf[:640 * 360].reshape((360, 640)).astype(np.float32)
             f2 = buf[640 * 360:640 * 360 * 2].reshape((360, 640)).astype(np.float32)
             diff = np.abs(f2 - f1)
-            res = compute_perspective_court_motion(diff)
+            res = compute_perspective_court_motion(diff, roi_config=roi_cfg)
             _MOTION_CACHE[cache_key] = res
             return res
 
@@ -343,7 +557,8 @@ def check_clip_is_real_play(cap, fps, s_cut, e_cut, min_dur=5.0, r_peaks=None, s
                 return False
 
     # 2. Multilateral court engagement & camera stability check
-    pts = np.linspace(s_cut + 0.15 * dur, e_cut - 0.15 * dur, 5)
+    n_pts = min(11, max(5, int(round(dur / 6.0))))
+    pts = np.linspace(s_cut + 0.12 * dur, e_cut - 0.12 * dur, n_pts)
     motions = [sample_instant_motion(cap, fps, pt, vpath=vpath, **ffmpeg_opts) for pt in pts]
     motions = [m for m in motions if m is not None]
     if not motions:
@@ -359,6 +574,9 @@ def check_clip_is_real_play(cap, fps, s_cut, e_cut, min_dur=5.0, r_peaks=None, s
     b_avg = float(np.mean([m[4] for m in motions]))
     b_max_all = float(max([m[4] for m in motions]))
 
+    roi_cfg = _COURT_ROI_REGISTRY.get(vpath) or (_COURT_ROI_REGISTRY.get(id(cap)) if cap is not None else None)
+    act_s = float(roi_cfg.get("active_scale", 1.0)) if roi_cfg else 1.0
+
     # Handheld mount/unmount camera shake
     if top_d_max > 9.0 and avg_our < 6.0:
         return False
@@ -368,7 +586,7 @@ def check_clip_is_real_play(cap, fps, s_cut, e_cut, min_dur=5.0, r_peaks=None, s
     # Casual walking / non-play intermission stroll:
     # In genuine badminton doubles, at least one explosive stroke/lunge/dive occurs (max_our >= 13.5 or max_near >= 12.0).
     # Rejects dead-ball walking intervals where adjacent court smashes produce false acoustic clusters.
-    if max_our < 13.5 and max_near < 12.0:
+    if max_our < 13.5 * act_s and max_near < 12.0 * act_s:
         return False
 
     # Dead-ball floor tapping / ball-scooping & acoustic cadence verification (v1.8.13):
@@ -380,14 +598,14 @@ def check_clip_is_real_play(cap, fps, s_cut, e_cut, min_dur=5.0, r_peaks=None, s
     if r_peaks and len(r_peaks) <= 8:
         span = r_peaks[-1][0] - r_peaks[0][0]
         min_phys_span = 4.0 + 0.8 * max(0, len(r_peaks) - 5)
-        if span < min_phys_span and max_our < 22.0:
+        if span < min_phys_span and max_our < 22.0 * act_s:
             return False
         tight_floor_taps = sum(
             1 for m in range(len(r_peaks) - 1)
             if (r_peaks[m + 1][0] - r_peaks[m][0] < 0.45)
             and r_peaks[m][1] < 1.0e7 and r_peaks[m + 1][1] < 1.0e7
         )
-        if tight_floor_taps >= 1 and max_our < 22.0:
+        if tight_floor_taps >= 1 and max_our < 22.0 * act_s:
             return False
 
     # Serve-only / Dead-ball walking / Sluggish near court rejection (v1.8.13):
@@ -395,15 +613,15 @@ def check_clip_is_real_play(cap, fps, s_cut, e_cut, min_dur=5.0, r_peaks=None, s
     # Normal walking produces max_near ~ 10-13. Genuine rallies produce max_near >= 13.5.
     # Short clusters (<= 8 hits) without active footwork represent server preparation or walking between points.
     if r_peaks and len(r_peaks) <= 8:
-        if max_near < 13.5 and max_our < 18.0:
+        if max_near < 13.5 * act_s and max_our < 18.0 * act_s:
             return False
 
     # Far court dormant (players standing around waiting, drinking water, changing balls)
-    if avg_far < 5.5 and max_far < 8.5:
+    if avg_far < 5.5 * act_s and max_far < 8.5 * act_s:
         return False
     # Near court dormant: In badminton doubles, near court players MUST exhibit active footwork!
     # If near court maximum motion never reached active footwork threshold, near players never hit a ball.
-    if max_near < 8.5 or avg_near < 5.5:
+    if max_near < 8.5 * act_s or avg_near < 5.5 * act_s:
         return False
     # Adjacent court dominant motion (Court 7 active while our court is scooping balls)
     if b_avg >= 13.0 and b_avg > 1.15 * avg_our:
@@ -615,22 +833,25 @@ def extract_multi_shot_rallies(peaks, v_dur, max_gap=2.85, min_dur=5.0, min_hits
                                 is_break = True
 
                 # Rule 2: Inter-point break / pre-serve stillness decoupling (Restart-Splitting - v1.9.1)
-                elif gap >= 1.80:
-                    # 1. Pre-serve stillness check before c[i+1] (Restart-Splitting)
-                    if cap is not None or vpath is not None:
+                if not is_break and gap >= 1.85:
+                    single_strong_open = (len(sub) == 1 and c[0][1] >= 1.2e7 and gap <= 2.25)
+                    # 1. Pre-serve stillness check before c[i+1] (require len(sub) >= 2 so valid serve isn't orphaned)
+                    if (cap is not None or vpath is not None) and len(sub) >= 2 and not single_strong_open:
                         m_pre = sample_instant_motion(cap, fps, c[i + 1][0] - 0.85, vpath=vpath, ffmpeg_bin=ffmpeg_bin)
                         if _check_serve_stillness(m_pre):
                             is_break = True
 
-                    # 2. Check if c[i+1] is a serve followed by standard return stroke (0.55s <= g <= 2.50s)
-                    if not is_break and gap >= 2.05:
+                    # 2. Acoustic serve-return / floor-scoop decoupling
+                    if not is_break and gap >= 2.10 and not single_strong_open:
                         if i + 2 < len(c):
                             g_next = c[i + 2][0] - c[i + 1][0]
-                            if 0.55 <= g_next <= 2.50 and (c[i][1] < 1.0e7 or c[i + 1][1] < 1.8e7):
+                            if 0.60 <= g_next <= 2.20 and (c[i][1] < 7.0e6 or c[i + 1][1] < 1.5e7):
+                                is_break = True
+                            elif len(sub) == 2 and g_next < 0.65 and c[i][1] < 2.5e7:
                                 is_break = True
 
                     # 3. Intermission court motion check
-                    if not is_break and gap >= 2.10:
+                    if not is_break and gap >= 2.10 and not single_strong_open:
                         if c[i][1] < 7.0e6 or c[i + 1][1] < 7.0e6:
                             is_break = True
                         elif cap is not None or vpath is not None:
@@ -640,14 +861,14 @@ def extract_multi_shot_rallies(peaks, v_dur, max_gap=2.85, min_dur=5.0, min_hits
                                 if our_m <= 7.5 or b_max >= 14.0 or (our_m <= 9.0 and min(near_m, far_m) <= 6.5):
                                     is_break = True
 
-                    # 4. Long gap clear flight threshold
-                    if not is_break and gap >= 2.65 and (cap is not None or vpath is not None):
+                    # 4. Visual stillness on long clear-length gaps even after an earlier smash
+                    if not is_break and gap >= 2.50 and (cap is not None or vpath is not None):
                         m_mid = sample_instant_motion(cap, fps, c[i][0] + 0.5 * gap, vpath=vpath, ffmpeg_bin=ffmpeg_bin)
-                        if m_mid is not None and m_mid[0] <= 11.0:
+                        if m_mid is not None and m_mid[0] <= 9.5 and min(m_mid[1], m_mid[2]) <= 8.5:
                             is_break = True
 
                 # Rule 3: Single dead-ball tap without continuation
-                elif gap >= 1.60:
+                if not is_break and gap >= 1.60:
                     has_continuation = False
                     if i + 2 < len(c):
                         g_next = c[i + 2][0] - c[i + 1][0]
@@ -673,11 +894,76 @@ def extract_multi_shot_rallies(peaks, v_dur, max_gap=2.85, min_dur=5.0, min_hits
         if sub:
             decoupled.append(sub)
 
+    # 2b. Visual intermission splitting on long multi-rally clusters glued by adjacent-court audio bleed
+    def _is_dormant_frame(m):
+        if m is None:
+            return False
+        our_m, far_m, near_m, top_d, b_max = m
+        return (
+            our_m <= 6.2
+            or (our_m <= 7.8 and min(far_m, near_m) <= 4.5)
+            or (b_max >= 16.0 and our_m <= 8.5)
+        )
+
+    visually_split = []
+    has_video = (cap is not None) or (vpath is not None)
+    for c in decoupled:
+        span_t = (c[-1][0] - c[0][0]) if c else 0.0
+        if not has_video or len(c) < max(14, min_hits * 2) or span_t < 24.0:
+            visually_split.append(c)
+            continue
+        t_samples = np.arange(c[0][0] + 2.0, c[-1][0] - 0.3, 1.5)
+        motions_seq = [
+            sample_instant_motion(cap, fps, float(t_s), vpath=vpath, ffmpeg_bin=ffmpeg_bin)
+            for t_s in t_samples
+        ]
+        dormant_flags = [_is_dormant_frame(m) for m in motions_seq]
+        # Also mark sustained slow-walking windows (>= 3 consecutive 1.5s samples all <= 8.3 with mean <= 7.2)
+        for j in range(max(0, len(motions_seq) - 2)):
+            win_m = motions_seq[j:j + 3]
+            if all(m is not None and m[0] <= 8.3 for m in win_m):
+                if float(np.mean([m[0] for m in win_m])) <= 7.2:
+                    dormant_flags[j] = dormant_flags[j + 1] = dormant_flags[j + 2] = True
+        idle_windows = []
+        run_start = None
+        for idx_s, flag in enumerate(dormant_flags):
+            if flag and run_start is None:
+                run_start = idx_s
+            elif not flag and run_start is not None:
+                if idx_s - run_start >= 2:
+                    idle_windows.append((float(t_samples[run_start]), float(t_samples[idx_s - 1])))
+                run_start = None
+        if run_start is not None and len(dormant_flags) - run_start >= 2:
+            idle_windows.append((float(t_samples[run_start]), float(t_samples[-1])))
+
+        if not idle_windows:
+            visually_split.append(c)
+            continue
+
+        cur_chunk = []
+        win_idx = 0
+        for p in c:
+            while win_idx < len(idle_windows) and p[0] > idle_windows[win_idx][1] + 0.60:
+                if cur_chunk:
+                    visually_split.append(cur_chunk)
+                    cur_chunk = []
+                win_idx += 1
+            if win_idx < len(idle_windows):
+                w_start, w_end = idle_windows[win_idx]
+                if (w_start - 0.50) <= p[0] <= (w_end + 0.50):
+                    if cur_chunk:
+                        visually_split.append(cur_chunk)
+                        cur_chunk = []
+                    continue
+            cur_chunk.append(p)
+        if cur_chunk:
+            visually_split.append(cur_chunk)
+
     # 3. Rally validation & pruning
     rallies = []
-    for cluster_i, c in enumerate(decoupled, 1):
+    for cluster_i, c in enumerate(visually_split, 1):
         if progress_cb:
-            progress_cb(0.45 + 0.55 * cluster_i / max(1, len(decoupled)), f"定位候选首尾 {cluster_i}/{len(decoupled)}")
+            progress_cb(0.45 + 0.55 * cluster_i / max(1, len(visually_split)), f"定位候选首尾 {cluster_i}/{len(visually_split)}")
         # Prune trailing floor pickup taps if preceded by gap >= 2.00s and low energy
         while len(c) >= min_hits and (c[-1][0] - c[-2][0]) >= 2.00 and c[-1][1] < 8.0e6:
             c = c[:-1]
@@ -866,22 +1152,24 @@ def extract_true_serve_kills(cap, fps, vpath, peaks, rallies, stable_start, unst
         if not sub_items:
             return []
         w_cap = open_video_capture(vpath)
-        w_fps = w_cap.get(cv2.CAP_PROP_FPS)
+        w_fps = w_cap.get(cv2.CAP_PROP_FPS) if w_cap is not None else 0.0
+        if w_cap is not None and vpath in _COURT_ROI_REGISTRY:
+            set_video_court_roi(id(w_cap), _COURT_ROI_REGISTRY[vpath])
         found = []
         for t_serve, t_k in sub_items:
-            km = sample_instant_motion(w_cap, w_fps, t_k - 0.08)
+            km = sample_instant_motion(w_cap, w_fps, t_k - 0.08, vpath=vpath)
             if not km or km[3] > 3.8 or km[4] > 9.0 or not (14.0 <= km[0] <= 26.0) or (km[1] < 10.0 and km[2] < 8.0):
                 continue
-            pre1 = sample_instant_motion(w_cap, w_fps, t_serve - 1.2)
-            pre2 = sample_instant_motion(w_cap, w_fps, t_serve - 0.6)
-            post = sample_instant_motion(w_cap, w_fps, t_k + 1.2)
+            pre1 = sample_instant_motion(w_cap, w_fps, t_serve - 1.2, vpath=vpath)
+            pre2 = sample_instant_motion(w_cap, w_fps, t_serve - 0.6, vpath=vpath)
+            post = sample_instant_motion(w_cap, w_fps, t_k + 1.2, vpath=vpath)
             if not (pre1 and pre2 and post):
                 continue
             if pre1[4] > 7.0 or pre2[4] > 6.5 or pre1[2] > 9.5 or pre2[2] > 9.5:
                 continue
             min_pre = min(pre1[0], pre2[0])
             if min_pre > 7.5:
-                pre0 = sample_instant_motion(w_cap, w_fps, t_serve - 2.0)
+                pre0 = sample_instant_motion(w_cap, w_fps, t_serve - 2.0, vpath=vpath)
                 if pre0 and pre0[4] <= 7.0 and pre0[2] <= 9.5:
                     min_pre = min(min_pre, pre0[0])
             surge = km[0] / (min_pre + 1e-4)
@@ -899,7 +1187,9 @@ def extract_true_serve_kills(cap, fps, vpath, peaks, rallies, stable_start, unst
                     "max_kill": km[0],
                     "surge": surge
                 })
-        w_cap.release()
+        if w_cap is not None:
+            _COURT_ROI_REGISTRY.pop(id(w_cap), None)
+            w_cap.release()
         return found
 
     chunks = [cand_items[i::8] for i in range(8)]
@@ -932,7 +1222,7 @@ def cut_lossless(ffmpeg_bin, vpath, s_cut, dur, out_path):
 
 
 def cut_exact(ffmpeg_bin, vpath, s_cut, dur, out_path):
-    v_enc = ["-c:v", "h264_videotoolbox", "-q:v", "65", "-pix_fmt", "yuv420p"] if sys.platform == "darwin" else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-threads", "2"]
+    v_enc = h264_encoder_args(quality=65, crf=18, preset="veryfast", threads=2)
     run_media_export(
         ffmpeg_bin, ["-ss", f"{s_cut:.6f}", "-i", vpath, "-t", f"{dur:.6f}",
                      "-map", "0:v:0", "-map", "0:a:0?", *v_enc,
@@ -965,7 +1255,7 @@ def generate_slowmo_replay(ffmpeg_bin, clip_path, out_path, slow_factor=0.4):
         f"[0:a]atrim=start=0.8:end=2.8,asetrate=48000*{slow_factor},aresample=48000[a_slow];"
         f"[v_norm][a_norm][v_slow][a_slow]concat=n=2:v=1:a=1[outv][outa]"
     )
-    v_enc = ["-c:v", "h264_videotoolbox", "-q:v", "65", "-pix_fmt", "yuv420p"] if sys.platform == "darwin" else ["-c:v", "libx264", "-preset", "fast", "-crf", "22"]
+    v_enc = h264_encoder_args(quality=65, crf=22, preset="fast")
     cmd = [
         ffmpeg_bin, "-y",
         "-i", clip_path,
@@ -1052,7 +1342,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 f.write(f"Dialogue: 2,{fmt_ass_time(cur)},{fmt_ass_time(nxt)},Timer,,0,0,0,,{timer_text}\\n\n")
                 cur = nxt
 
-        v_enc = ["-c:v", "h264_videotoolbox", "-q:v", "65", "-pix_fmt", "yuv420p"] if sys.platform == "darwin" else ["-c:v", "libx264", "-preset", "fast", "-crf", "18"]
+        v_enc = h264_encoder_args(quality=65, crf=18, preset="fast")
         cmd = [
             ffmpeg_bin, "-y",
             "-i", os.path.abspath(clip_path),
@@ -1093,6 +1383,9 @@ def main():
     parser.add_argument("--ffmpeg", default=DEFAULT_FFMPEG, help="FFmpeg 路径，亦可设置 BADMINTON_FFMPEG")
     parser.add_argument("--exact", action="store_true", help="帧级精剪，重新编码")
     parser.add_argument("--jobs", type=int, help="导出并发数（流复制默认 8，精剪默认 2）")
+    parser.add_argument("--proxy", help="可选低码率分析代理视频（例如 Insta360 LRV_*.lrv）；仅用于分析，导出仍读取原视频")
+    parser.add_argument("--no-proxy", dest="use_proxy", action="store_false", default=True,
+                        help="禁用同目录 .lrv / proxy 自动加速分析")
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument("--analyze-only", action="store_true", help="仅输出回合时间轴 JSON")
     operation.add_argument("--timeline", help="按现有或人工编辑的时间轴导出，仅接受单个源视频")
@@ -1116,6 +1409,8 @@ def main():
     if os.path.isdir(source):
         if args.timeline:
             parser.error("--timeline 需要单个源视频")
+        if args.proxy:
+            parser.error("--proxy 仅支持单个源视频")
         videos = [os.path.join(source, name) for name in sorted(os.listdir(source))
                   if name.lower().endswith(VIDEO_EXTENSIONS) and os.path.isfile(os.path.join(source, name))]
     else:
@@ -1134,6 +1429,7 @@ def main():
         strict_visual=args.strict_visual, min_hits=args.min_hits, min_duration=args.min_duration,
         lineup_threshold=args.lineup_threshold, rest_gap=args.rest_gap, long_intermission=args.long_intermission,
         min_rallies_per_game=args.min_rallies_per_game, exact=args.exact, jobs=args.jobs,
+        use_proxy=args.use_proxy, proxy_path=args.proxy,
     )
     from input_check import check_input_ready
     from quality_review import write_review_reports

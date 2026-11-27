@@ -68,6 +68,12 @@ CLI 每个输入先检查文件稳定性、视频元数据与音轨。未就绪�
 
 CLI 现在输出候选拆分、首尾定位、视觉核验和导出的进度。`analysis_diagnostics.serve_kill` 保存声学各门槛与视觉筛选计数，帮助解释“为什么检出 0 个”；历史时间轴没有这些计数时保留缺失状态。
 
-详细复核与真实素材验收方法见 [质量复核](references/quality-review.md)。本版没有新增球场校准、连续动作分类或代理解码，也没有未经验证地放宽检测阈值。
+- 详细复核与真实素材验收方法见 [质量复核](references/quality-review.md)。接发短分筛选阈值保持保守策略（未在无视频对照时放宽）；连续动作分类尚未实现。
+
+## 1.9.1 代理加速、斜视角校准与断点防粘连
+
+- **代理加速扫描 (`--proxy` / `--no-proxy`)**：同一目录下存在与源文件时长偏差 `<= 0.35s` 的同源低码率代理视频（如 Insta360 Ace Pro 2 的 `LRV_*.lrv` / `PRO_LRV_*.lrv` 或 `<stem>_proxy.mp4`）时，自动使用代理视频提取 16 kHz 音轨并解码分析运动区域（macOS 上代理 `.lrv` 自动走 FFmpeg 软解避免 AVFoundation 报警），而无损或精剪导出仍始终从原始高分辨率源文件读取。
+- **球场 ROI 自动校准 (`calibrate_court_roi`)**：根据全片运动分布自动区分居中三场视角（`centered`）与单侧斜视角（如 `left_wide` / `left_diagonal` / `right_diagonal`），并联动更新 ReID 球员站位区域，减少邻场干扰与远端选手漏检；校准结果写入 `analysis_diagnostics.court_roi`。
+- **防粘连与切点一致性修复**：修复 `Rule 1`（重杀后断句）旁路 `Rule 2`（局间停顿断点）的问题并恢复声学门限；对 `>= 24s`、邻场声学串音导致音峰间距偏密的长簇增加视觉慢走/静默窗拆分；边界重叠中点裁切同步修剪 `peaks`，消除 `peaks_outside_boundary` 误报；修复 `modes_handler.py` 竖屏裁剪缺失 `sys` 导入导致的 `NameError`。
 
 1.9.0 调整了候选标签与分局目录命名。再次导出建议选新目录，避免旧版本留下的片段与新结果混在一起；工具不会清理既有导出文件。

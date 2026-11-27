@@ -48,6 +48,9 @@ from badminton_cutter import (
     generate_slowmo_replay,
     get_video_duration,
     verify_multimodal_shots,
+    calibrate_court_roi,
+    find_matching_proxy,
+    set_video_court_roi,
 )
 from quality_review import audit_timeline, write_review_reports
 from match_segmenter import (
@@ -129,6 +132,8 @@ class CutterConfig:
     min_rallies_per_game: int = 8
     exact: bool = False
     jobs: Optional[int] = None
+    use_proxy: bool = True
+    proxy_path: Optional[str] = None
 
 
 @dataclass
@@ -355,6 +360,7 @@ def analysis_cache_key(vpath: str, config: CutterConfig) -> str:
         __version__, source_fingerprint(vpath), config.ffmpeg_bin, HAS_CV2, wants_serve_kills(config),
         config.strict_visual, config.min_hits, config.min_duration, config.split_by_game,
         config.lineup_threshold, config.rest_gap, config.long_intermission, config.min_rallies_per_game,
+        bool(config.use_proxy), config.proxy_path or "",
     )
     return hashlib.sha256(json.dumps(settings).encode("utf-8")).hexdigest()
 
@@ -577,16 +583,26 @@ def analyze_video_file(
     v_dur = get_video_duration(vpath, config.ffmpeg_bin)
     if v_dur <= 1.0:
         raise ValueError(f"视频不可读、时长不超过 1 秒或尚未写入完成: {vpath}")
+    scan_path = vpath
+    proxy_used = None
+    if config.use_proxy or config.proxy_path:
+        found_proxy = find_matching_proxy(vpath, config.ffmpeg_bin, explicit_proxy=config.proxy_path)
+        if found_proxy:
+            scan_path = found_proxy
+            proxy_used = found_proxy
+            _log(f"  ⚡ 已启用低码率代理加速扫描: {os.path.basename(found_proxy)}（导出仍读取原视频）")
+
     timeline = VideoTimeline(
         video_path=vpath, display_name=display_name, folder_name=folder_name,
         duration=v_dur, stable_start=0.0, unstable_end=v_dur,
         analysis_key=key, source_identity=source_identity,
     )
-    wav_path = audio_cache_path(vpath, config.ffmpeg_bin)
+    timeline.analysis_diagnostics["analysis_proxy"] = proxy_used
+    wav_path = audio_cache_path(scan_path, config.ffmpeg_bin)
 
     _prog(5.0, f"正在提取音频轨: {display_name}...")
     _log(f"🎬 开始扫描视频 [{display_name}] (总时长: {format_time_zh(v_dur)})")
-    extract_audio_wav(vpath, wav_path, config.ffmpeg_bin)
+    extract_audio_wav(scan_path, wav_path, config.ffmpeg_bin)
     if _cancelled():
         return timeline
 
@@ -597,15 +613,23 @@ def analyze_video_file(
     cap = None
     fps = 0.0
     if HAS_CV2:
-        cap = open_video_capture(vpath)
+        cap = open_video_capture(scan_path)
         fps = cap.get(cv2.CAP_PROP_FPS) if cap is not None else 0.0
         _MOTION_CACHE.clear()
 
+    court_roi = None
     try:
         _prog(22.0, "正在校准固定机位实战时间窗...")
         stable_start, unstable_end = fast_camera_match_window(cap, fps, v_dur)
         timeline.stable_start = stable_start
         timeline.unstable_end = unstable_end
+        court_roi = calibrate_court_roi(cap, fps, v_dur, stable_start=stable_start, unstable_end=unstable_end)
+        set_video_court_roi(scan_path, court_roi)
+        if cap is not None:
+            set_video_court_roi(id(cap), court_roi)
+        timeline.analysis_diagnostics["court_roi"] = court_roi
+        if court_roi.get("calibrated"):
+            _log(f"  📐 已自动校准斜视角球场区域 ({court_roi.get('layout')})")
         peaks = [p for p in peaks if stable_start <= p[0] <= unstable_end]
         _log(
             f"  📷 机位稳定时间窗: {format_time_zh(stable_start)} ~ {format_time_zh(unstable_end)} (有效击球 {len(peaks)} 次)"
@@ -616,7 +640,7 @@ def analyze_video_file(
         _prog(32.0, "正在提取候选多拍回合与死球截断...")
         rallies = extract_multi_shot_rallies(
             peaks, v_dur, min_dur=config.min_duration, min_hits=config.min_hits,
-            cap=cap, fps=fps, vpath=vpath, ffmpeg_bin=config.ffmpeg_bin,
+            cap=cap, fps=fps, vpath=scan_path, ffmpeg_bin=config.ffmpeg_bin,
             progress_cb=lambda fraction, message: _prog(22.0 + 10.0 * fraction, message),
         )
         _log(f"  🏸 初步聚合出候选多拍区间: {len(rallies)} 处")
@@ -647,36 +671,43 @@ def analyze_video_file(
                     r_peaks=r_peaks,
                     stable_start=stable_start,
                     unstable_end=unstable_end,
-                    vpath=vpath,
+                    vpath=scan_path,
                     min_hits=config.min_hits,
                     ffmpeg_bin=config.ffmpeg_bin,
                 ):
                     continue
                 e_cut, r_peaks = detect_visual_deadball_cutoff(
-                    vpath, s_cut, e_cut, r_peaks, cap=cap, fps=fps
+                    scan_path, s_cut, e_cut, r_peaks, cap=cap, fps=fps
                 )
 
-            dur = e_cut - s_cut
+            s_cut_r = round(s_cut, 2)
+            e_cut_r = round(e_cut, 2)
+            dur = round(e_cut_r - s_cut_r, 2)
+            r_peaks = [p for p in r_peaks if s_cut_r <= p[0] <= e_cut_r]
             if dur < config.min_duration or len(r_peaks) < config.min_hits:
                 continue
 
             if valid_rallies:
                 prev_r = valid_rallies[-1]
                 # Boundary clamping: if dead-ball buffer overlaps with the next serve setup, resolve at midpoint
-                # without gluing separate rallies together into monster clips (v1.9.1)
-                if s_cut < prev_r["e_cut"]:
-                    mid_t = round((prev_r["e_cut"] + s_cut) / 2.0, 2)
+                # and trim acoustic peaks on both clips so peaks never fall outside [s_cut, e_cut].
+                if s_cut_r < prev_r["e_cut"]:
+                    mid_t = round((prev_r["e_cut"] + s_cut_r) / 2.0, 2)
+                    cur_dur = round(e_cut_r - mid_t, 2)
+                    cur_peaks = [p for p in r_peaks if mid_t <= p[0] <= e_cut_r]
+                    if cur_dur < max(4.0, config.min_duration) or not cur_peaks:
+                        continue
                     prev_r["e_cut"] = mid_t
                     prev_r["dur"] = round(prev_r["e_cut"] - prev_r["s_cut"], 2)
-                    s_cut = mid_t
-                    dur = round(e_cut - s_cut, 2)
-                    if dur < 4.0:
-                        continue
+                    prev_r["peaks"] = [p for p in prev_r["peaks"] if prev_r["s_cut"] <= p[0] <= prev_r["e_cut"]]
+                    s_cut_r = mid_t
+                    dur = cur_dur
+                    r_peaks = cur_peaks
 
             valid_rallies.append(
                 {
-                    "s_cut": round(s_cut, 2),
-                    "e_cut": round(e_cut, 2),
+                    "s_cut": s_cut_r,
+                    "e_cut": e_cut_r,
                     "dur": round(dur, 2),
                     "peaks": r_peaks,
                 }
@@ -702,9 +733,9 @@ def analyze_video_file(
                 i_idx, s_t = task
                 try:
                     frame = extract_serve_keyframe(
-                        vpath, s_t, ffmpeg_bin=config.ffmpeg_bin
+                        scan_path, s_t, ffmpeg_bin=config.ffmpeg_bin
                     )
-                    embs = extract_court_player_embeddings(frame, num_players=4)
+                    embs = extract_court_player_embeddings(frame, num_players=4, court_roi=court_roi)
                 except Exception:
                     embs = [np.zeros(512, dtype=np.float32) for _ in range(4)]
                 return i_idx, embs
@@ -758,7 +789,7 @@ def analyze_video_file(
             _prog(85.0, "正在扫描发球/接发球一拍定死名场面...")
             short_diagnostics = {}
             kills = extract_true_serve_kills(
-                cap, fps, vpath, peaks, rallies, stable_start, unstable_end, v_dur,
+                cap, fps, scan_path, peaks, rallies, stable_start, unstable_end, v_dur,
                 diagnostics=short_diagnostics,
             )
             timeline.analysis_diagnostics["serve_kill"] = short_diagnostics
@@ -794,7 +825,9 @@ def analyze_video_file(
         )
         return timeline
     finally:
+        set_video_court_roi(scan_path, None)
         if cap is not None:
+            set_video_court_roi(id(cap), None)
             cap.release()
 
 

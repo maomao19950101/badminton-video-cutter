@@ -150,3 +150,24 @@ class TestMediaExport(unittest.TestCase):
         clips = list(output.glob("*/个人高光Solo视角_near_left/*.mp4"))
         self.assertEqual(len(clips), 2)
         self.assertTrue(all(path.stat().st_size > 0 for path in clips))
+
+    def test_lrv_proxy_accelerates_analysis_and_exports_original_source(self):
+        match_dir = self.root / "acepro2"
+        match_dir.mkdir()
+        src = match_dir / "VID_20261126_213255_099.mp4"
+        proxy = match_dir / "LRV_20261126_213255_099.lrv"
+        self.ff("-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=12",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=12",
+                "-c:v", "libx264", "-g", "90", "-c:a", "aac", src)
+        self.ff("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=12",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=12",
+                "-c:v", "libx264", "-g", "90", "-c:a", "aac", "-f", "mp4", proxy)
+        detected = cutter.find_matching_proxy(str(src), self.ffmpeg)
+        self.assertEqual(Path(detected).resolve(), proxy.resolve())
+        with patch.object(engine.tempfile, "gettempdir", return_value=str(self.root)), \
+             patch("gui_engine.extract_multi_shot_rallies", return_value=[]):
+            tl_proxy = engine.analyze_video_file(str(src), 1, engine.CutterConfig(ffmpeg_bin=self.ffmpeg, strict_visual=False), use_cache=False)
+            self.assertEqual(Path(tl_proxy.video_path).resolve(), src.resolve())
+            self.assertEqual(Path(tl_proxy.analysis_diagnostics["analysis_proxy"]).resolve(), proxy.resolve())
+            tl_noproxy = engine.analyze_video_file(str(src), 1, engine.CutterConfig(ffmpeg_bin=self.ffmpeg, strict_visual=False, use_proxy=False), use_cache=False)
+            self.assertIsNone(tl_noproxy.analysis_diagnostics.get("analysis_proxy"))

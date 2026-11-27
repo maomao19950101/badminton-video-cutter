@@ -1,3 +1,11 @@
+# 1.9.1 — 2026-11-27
+
+- 新增同源代理视频加速扫描 (`find_matching_proxy`，支持 `--proxy` / `--no-proxy`)：自动配对 Insta360 `LRV_*.lrv` / `PRO_LRV_*.lrv` 与 `<stem>_proxy.mp4`（校验时长偏差 `<= 0.35s` 与音视频流就绪），仅用于音频提取与视觉分析，导出仍读取高码率原片；macOS 下 `.lrv` 自动跳过 `CAP_AVFOUNDATION` 消除容器警告，并将代理路径记录到 `analysis_diagnostics.analysis_proxy`。
+- 新增全片球场区域自动校准 (`calibrate_court_roi` & `set_video_court_roi`)：自动区分居中视角与斜视角球场（`left_wide` / `left_diagonal` / `right_diagonal`），在 `check_clip_is_real_play` 采用 `active_scale` 适配宽域球场而不抬高静止门槛，并同步调整 `match_segmenter.extract_court_player_embeddings` 的四人区块。
+- 修复 `Rule 1` 触发路径阻塞 `Rule 2` 间歇断开的问题，恢复 Rule 2 声学门槛与单拍开局护栏，修复 `test_rally_decoupling` 2 项回归失败；新增邻场串音长簇视觉停顿/慢走窗口拆分，以及 `gui_engine` 边界中点裁切同步修剪 `peaks`。
+- 修复 `modes_handler.generate_vertical_clip` 缺少 `import sys` 的 `NameError`，抽离共享 `h264_encoder_args`，全套测试扩展至 77 项并通过。
+- 使用 2026-11-26 Ace Pro 2 实拍三场双打视频（4K HEVC，`054`/`055`/`056`）实测验收并无损导出 174 段多拍（分为 11 局）。
+
 # 1.9.0 — 2026-11-10
 
 - 批量 skill 流程明确先分析、复核候选，再按时间轴导出。

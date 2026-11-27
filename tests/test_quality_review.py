@@ -132,5 +132,41 @@ class TestBatchInputQueue(unittest.TestCase):
         self.assertEqual(analyzed, ["b.mp4"])
 
 
+class TestBoundaryClampingSync(unittest.TestCase):
+    def test_boundary_clamping_trims_peaks_without_outside_warnings(self):
+        import gui_engine as engine
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "dummy.mp4"
+            src.write_bytes(b"mp4")
+            overlapping = [
+                {
+                    "first_hit": 10.75, "last_hit": 19.60, "hits": 5, "clip_dur": 10.50,
+                    "s_cut": 10.00, "e_cut": 20.50,
+                    "peaks": [(10.75, 2e7), (12.0, 2e7), (14.5, 2e7), (17.0, 2e7), (19.60, 2e7)],
+                },
+                {
+                    "first_hit": 19.10, "last_hit": 29.00, "hits": 5, "clip_dur": 12.00,
+                    "s_cut": 18.50, "e_cut": 30.50,
+                    "peaks": [(19.10, 2e7), (21.5, 2e7), (24.0, 2e7), (26.5, 2e7), (29.0, 2e7)],
+                },
+            ]
+            with patch("gui_engine.get_video_duration", return_value=40.0), \
+                 patch("gui_engine.audio_cache_path", return_value=str(Path(tmp) / "a.wav")), \
+                 patch("gui_engine.extract_audio_wav"), \
+                 patch("gui_engine.detect_hits", return_value=[]), \
+                 patch("gui_engine.HAS_CV2", False), \
+                 patch("gui_engine.extract_multi_shot_rallies", return_value=overlapping), \
+                 patch("gui_engine.try_load_cached_timeline", return_value=None), \
+                 patch("gui_engine.save_timeline_json"):
+                cfg = engine.CutterConfig(modes=["duopai"], strict_visual=False, split_by_game=False, use_proxy=False)
+                tl = engine.analyze_video_file(str(src), 1, cfg, use_cache=False)
+            report = audit_timeline(tl.to_dict())
+            codes = [issue["code"] for issue in report["issues"]]
+            self.assertNotIn("overlap", codes)
+            self.assertNotIn("peaks_outside_boundary", codes)
+            self.assertEqual(len(tl.enabled_rallies), 2)
+            self.assertAlmostEqual(tl.enabled_rallies[0].e_cut, tl.enabled_rallies[1].s_cut, places=2)
+
+
 if __name__ == "__main__":
     unittest.main()

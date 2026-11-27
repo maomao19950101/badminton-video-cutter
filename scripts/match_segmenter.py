@@ -122,7 +122,7 @@ def extract_serve_keyframe(
 
 
 def extract_court_player_embeddings(
-    frame: np.ndarray, num_players: int = 4
+    frame: np.ndarray, num_players: int = 4, court_roi: dict = None
 ) -> List[np.ndarray]:
     """
     Extracts 512-dimensional normalized player appearance vectors.
@@ -134,8 +134,40 @@ def extract_court_player_embeddings(
     if frame.size == 0 or np.mean(frame) < 5.0:
         return [np.zeros(512, dtype=np.float32) for _ in range(num_players)]
 
-    # 1. Estimate court floor color from center play zone
-    center_patch = frame[int(h * 0.55):int(h * 0.65), int(w * 0.42):int(w * 0.58)]
+    if court_roi and court_roi.get("calibrated"):
+        fy1, fy2 = court_roi["far_y"]
+        fx1, fx2 = court_roi["far_x"]
+        ny1, ny2 = court_roi["near_y"]
+        nx1, nx2 = court_roi["near_x"]
+        fx_mid = 0.5 * (fx1 + fx2)
+        nx_mid = 0.5 * (nx1 + nx2)
+        center_patch = frame[
+            int(h * max(0.0, ny1 + 0.02)):int(h * min(0.85, ny1 + 0.15)),
+            int(w * max(0.05, nx_mid - 0.10)):int(w * min(0.95, nx_mid + 0.10)),
+        ]
+        quad_masks = [
+            (int(h * ny1), int(h * ny2), int(w * nx1), int(w * nx_mid), 30.0),
+            (int(h * ny1), int(h * ny2), int(w * nx_mid), int(w * nx2), 30.0),
+            (int(h * fy1), int(h * fy2), int(w * fx1), int(w * fx_mid), 24.0),
+            (int(h * fy1), int(h * fy2), int(w * fx_mid), int(w * fx2), 24.0),
+        ]
+    else:
+        # 1. Estimate court floor color from center play zone
+        center_patch = frame[int(h * 0.55):int(h * 0.65), int(w * 0.42):int(w * 0.58)]
+        # 3. Perspective-calibrated court zones
+        # Far half-court: Y in [0.40 H, 0.58 H], X in [0.36 W, 0.58 W]
+        # Near half-court: Y in [0.58 H, 0.88 H], X in [0.24 W, 0.74 W]
+        quad_masks = [
+            # Near Left
+            (int(h * 0.58), int(h * 0.88), int(w * 0.24), int(w * 0.49), 30.0),
+            # Near Right
+            (int(h * 0.58), int(h * 0.88), int(w * 0.49), int(w * 0.74), 30.0),
+            # Far Left
+            (int(h * 0.40), int(h * 0.58), int(w * 0.36), int(w * 0.47), 24.0),
+            # Far Right
+            (int(h * 0.40), int(h * 0.58), int(w * 0.47), int(w * 0.58), 24.0),
+        ]
+
     if center_patch.size > 0:
         mat_color = np.median(center_patch, axis=(0, 1))
     else:
@@ -143,20 +175,6 @@ def extract_court_player_embeddings(
 
     # 2. Foreground segmentation (pixels deviating from court mat)
     color_diff = np.linalg.norm(frame.astype(np.float32) - mat_color, axis=-1)
-
-    # 3. Perspective-calibrated court zones
-    # Far half-court: Y in [0.40 H, 0.58 H], X in [0.36 W, 0.58 W]
-    # Near half-court: Y in [0.58 H, 0.88 H], X in [0.24 W, 0.74 W]
-    quad_masks = [
-        # Near Left
-        (int(h * 0.58), int(h * 0.88), int(w * 0.24), int(w * 0.49), 30.0),
-        # Near Right
-        (int(h * 0.58), int(h * 0.88), int(w * 0.49), int(w * 0.74), 30.0),
-        # Far Left
-        (int(h * 0.40), int(h * 0.58), int(w * 0.36), int(w * 0.47), 24.0),
-        # Far Right
-        (int(h * 0.40), int(h * 0.58), int(w * 0.47), int(w * 0.58), 24.0),
-    ]
 
     embeddings = []
     selected_quads = quad_masks[:num_players] if num_players in (1, 2, 4) else quad_masks

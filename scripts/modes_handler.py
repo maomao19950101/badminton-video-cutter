@@ -10,12 +10,29 @@ Provides specialized video editing and analytical modes:
 
 import os
 import subprocess
+import sys
 import tempfile
 from typing import List, Dict, Any, Optional
 
 
 VIDEO_EXTENSIONS = (".mp4", ".mov", ".mkv", ".ts")
 PLAYER_QUADRANTS = ("near_left", "near_right", "far_left", "far_right")
+
+
+def h264_encoder_args(
+    quality: int = 65,
+    crf: int = 18,
+    preset: str = "veryfast",
+    threads: Optional[int] = None,
+) -> List[str]:
+    """Return platform-appropriate H.264 encoder flags for FFmpeg."""
+    if sys.platform == "darwin":
+        return ["-c:v", "h264_videotoolbox", "-q:v", str(quality), "-pix_fmt", "yuv420p"]
+    args = ["-c:v", "libx264", "-preset", preset, "-crf", str(crf)]
+    if threads is not None:
+        args.extend(["-threads", str(threads)])
+    args.extend(["-pix_fmt", "yuv420p"])
+    return args
 
 
 def run_media_export(ffmpeg_bin: str, args: List[str], output_path: str, cwd: Optional[str] = None) -> None:
@@ -89,7 +106,7 @@ def generate_vertical_clip(
         f"crop=trunc(min(iw\\,ih*{ratio_w}/{ratio_h})/2)*2:"
         f"trunc(min(ih\\,iw*{ratio_h}/{ratio_w})/2)*2"
     )
-    v_enc = ["-c:v", "h264_videotoolbox", "-q:v", "65", "-pix_fmt", "yuv420p"] if sys.platform == "darwin" else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p"]
+    v_enc = h264_encoder_args(quality=65, crf=22, preset="veryfast")
     run_media_export(
         ffmpeg_bin,
         ["-i", in_path, "-vf", f"{crop},scale={target_w}:{target_h},setsar=1",
