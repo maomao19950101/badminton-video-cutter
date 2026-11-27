@@ -56,7 +56,7 @@ from modes_handler import (
     PLAYER_QUADRANTS,
 )
 
-__version__ = "1.9.1"
+__version__ = "1.9.2"
 
 
 def resolve_ffmpeg_bin():
@@ -770,11 +770,21 @@ def extract_multi_shot_rallies(peaks, v_dur, max_gap=2.85, min_dur=5.0, min_hits
     if curr:
         clusters.append(curr)
 
+    roi_cfg = _COURT_ROI_REGISTRY.get(vpath) or (_COURT_ROI_REGISTRY.get(id(cap)) if cap is not None else None)
+    act_s = float(roi_cfg.get("active_scale", 1.0)) if roi_cfg else 1.0
+
     def _check_serve_stillness(m):
         if m is None:
             return False
         our_m, far_m, near_m, top_d, b_max = m
-        return b_max <= 8.5 and (our_m <= 7.5 or (near_m <= 7.0 and our_m <= 10.0) or (far_m <= 7.0 and our_m <= 10.0))
+        return b_max <= 8.5 and (
+            our_m <= 7.5 * act_s
+            or (near_m <= 7.0 * act_s and our_m <= 10.0 * act_s)
+            or (far_m <= 7.0 * act_s and our_m <= 10.0 * act_s)
+        )
+
+    def _is_dead_still(m):
+        return m is not None and m[4] <= 8.5 and m[0] <= 6.5 * act_s
 
     # 2. Decouple inter-point walking intermissions, deadball drops, and serves
     decoupled = []
@@ -832,14 +842,32 @@ def extract_multi_shot_rallies(peaks, v_dur, max_gap=2.85, min_dur=5.0, min_hits
                             if not has_attack and not is_rapid_net_play:
                                 is_break = True
 
-                # Rule 2: Inter-point break / pre-serve stillness decoupling (Restart-Splitting - v1.9.1)
+                # Rule 2: Inter-point break / pre-serve stillness decoupling (Restart-Splitting - v1.9.2)
                 if not is_break and gap >= 1.85:
                     single_strong_open = (len(sub) == 1 and c[0][1] >= 1.2e7 and gap <= 2.25)
                     # 1. Pre-serve stillness check before c[i+1] (require len(sub) >= 2 so valid serve isn't orphaned)
                     if (cap is not None or vpath is not None) and len(sub) >= 2 and not single_strong_open:
                         m_pre = sample_instant_motion(cap, fps, c[i + 1][0] - 0.85, vpath=vpath, ffmpeg_bin=ffmpeg_bin)
                         if _check_serve_stillness(m_pre):
-                            is_break = True
+                            # Guard mid-rally high defensive lifts/clears (1.85 <= gap < 2.35):
+                            # when strong rally strokes frame the float, require dual-window
+                            # dead-ball stillness instead of a single mid-flight snapshot.
+                            recent_attack = (
+                                c[i][1] >= 2.0e7
+                                or any(p[1] >= 3.5e7 for p in sub[-2:])
+                            )
+                            strong_continuation = (
+                                c[i + 1][1] >= 1.8e7
+                                and i + 2 < len(c)
+                                and (c[i + 2][0] - c[i + 1][0]) <= 1.25
+                                and c[i + 2][1] >= 2.5e7
+                            )
+                            if gap < 2.35 and recent_attack and strong_continuation:
+                                m_pre2 = sample_instant_motion(cap, fps, c[i + 1][0] - 0.50, vpath=vpath, ffmpeg_bin=ffmpeg_bin)
+                                if _is_dead_still(m_pre) and _is_dead_still(m_pre2):
+                                    is_break = True
+                            else:
+                                is_break = True
 
                     # 2. Acoustic serve-return / floor-scoop decoupling
                     if not is_break and gap >= 2.10 and not single_strong_open:
@@ -895,46 +923,69 @@ def extract_multi_shot_rallies(peaks, v_dur, max_gap=2.85, min_dur=5.0, min_hits
             decoupled.append(sub)
 
     # 2b. Visual intermission splitting on long multi-rally clusters glued by adjacent-court audio bleed
+    # Keep stationary thresholds unscaled by active_scale (per v1.9.1 ROI calibration rule:
+    # active_scale lowers play thresholds on wide courts, never raises/shrinks dormant ceilings).
     def _is_dormant_frame(m):
         if m is None:
             return False
         our_m, far_m, near_m, top_d, b_max = m
         return (
-            our_m <= 6.2
-            or (our_m <= 7.8 and min(far_m, near_m) <= 4.5)
-            or (b_max >= 16.0 and our_m <= 8.5)
+            our_m <= 6.0
+            or (our_m <= 7.2 and min(far_m, near_m) <= 4.5)
+            or (b_max >= 16.0 and our_m <= 8.0)
         )
 
     visually_split = []
     has_video = (cap is not None) or (vpath is not None)
     for c in decoupled:
         span_t = (c[-1][0] - c[0][0]) if c else 0.0
-        if not has_video or len(c) < max(14, min_hits * 2) or span_t < 24.0:
+        if not has_video or len(c) < max(16, min_hits * 2) or span_t < 26.0:
             visually_split.append(c)
             continue
-        t_samples = np.arange(c[0][0] + 2.0, c[-1][0] - 0.3, 1.5)
+        t_samples = np.arange(c[0][0] + 2.0, c[-1][0] - 0.3, 1.0)
         motions_seq = [
             sample_instant_motion(cap, fps, float(t_s), vpath=vpath, ffmpeg_bin=ffmpeg_bin)
             for t_s in t_samples
         ]
         dormant_flags = [_is_dormant_frame(m) for m in motions_seq]
-        # Also mark sustained slow-walking windows (>= 3 consecutive 1.5s samples all <= 8.3 with mean <= 7.2)
-        for j in range(max(0, len(motions_seq) - 2)):
-            win_m = motions_seq[j:j + 3]
-            if all(m is not None and m[0] <= 8.3 for m in win_m):
-                if float(np.mean([m[0] for m in win_m])) <= 7.2:
-                    dormant_flags[j] = dormant_flags[j + 1] = dormant_flags[j + 2] = True
+        # Mark sustained slow-walking windows (>= 5 consecutive 1.0s samples all <= 7.2 with mean <= 6.2)
+        for j in range(max(0, len(motions_seq) - 4)):
+            win_m = motions_seq[j:j + 5]
+            if all(m is not None and m[0] <= 7.2 for m in win_m):
+                if float(np.mean([m[0] for m in win_m])) <= 6.2:
+                    for k_w in range(5):
+                        dormant_flags[j + k_w] = True
         idle_windows = []
+
+        def _accept_idle_run(start_idx, end_idx_excl):
+            run_len = end_idx_excl - start_idx
+            if run_len < 2:
+                return
+            w_s = float(t_samples[start_idx])
+            w_e = float(t_samples[end_idx_excl - 1])
+            if run_len == 2:
+                # Strict 2s stationary window: both samples truly calm and no strong shot within ±0.25s
+                m_pair = motions_seq[start_idx:end_idx_excl]
+                if not all(m is not None and m[0] <= 6.2 for m in m_pair) or float(np.mean([m[0] for m in m_pair])) > 5.85:
+                    return
+                if any((w_s - 0.25) <= p[0] <= (w_e + 0.25) and p[1] >= 2.2e7 for p in c):
+                    return
+            elif run_len == 3 and any(
+                (w_s - 0.10) <= p[0] <= (w_e + 0.10) and p[1] >= 2.8e7
+                for p in c
+            ):
+                return
+            idle_windows.append((w_s, w_e))
+
         run_start = None
         for idx_s, flag in enumerate(dormant_flags):
             if flag and run_start is None:
                 run_start = idx_s
             elif not flag and run_start is not None:
-                if idx_s - run_start >= 2:
-                    idle_windows.append((float(t_samples[run_start]), float(t_samples[idx_s - 1])))
+                _accept_idle_run(run_start, idx_s)
                 run_start = None
-        if run_start is not None and len(dormant_flags) - run_start >= 2:
-            idle_windows.append((float(t_samples[run_start]), float(t_samples[-1])))
+        if run_start is not None:
+            _accept_idle_run(run_start, len(dormant_flags))
 
         if not idle_windows:
             visually_split.append(c)
@@ -943,14 +994,14 @@ def extract_multi_shot_rallies(peaks, v_dur, max_gap=2.85, min_dur=5.0, min_hits
         cur_chunk = []
         win_idx = 0
         for p in c:
-            while win_idx < len(idle_windows) and p[0] > idle_windows[win_idx][1] + 0.60:
+            while win_idx < len(idle_windows) and p[0] > idle_windows[win_idx][1] + 0.10:
                 if cur_chunk:
                     visually_split.append(cur_chunk)
                     cur_chunk = []
                 win_idx += 1
             if win_idx < len(idle_windows):
                 w_start, w_end = idle_windows[win_idx]
-                if (w_start - 0.50) <= p[0] <= (w_end + 0.50):
+                if w_start <= p[0] <= (w_end + 0.05):
                     if cur_chunk:
                         visually_split.append(cur_chunk)
                         cur_chunk = []
@@ -998,12 +1049,6 @@ def extract_multi_shot_rallies(peaks, v_dur, max_gap=2.85, min_dur=5.0, min_hits
         #    ball-retrieval / walking noise and are rejected completely.
         has_video_source = (cap is not None) or (vpath is not None)
         if has_video_source and len(c) >= min_hits:
-            def _check_serve_stillness(m):
-                if m is None:
-                    return False
-                our_m, far_m, near_m, top_d, b_max = m
-                return b_max <= 8.5 and (our_m <= 7.5 or (near_m <= 7.0 and our_m <= 10.0) or (far_m <= 7.0 and our_m <= 10.0))
-
             g_lead = (c[1][0] - c[0][0]) if len(c) > 1 else 1.0
             m_pre_list = [
                 sample_instant_motion(cap, fps, c[0][0] - dt, vpath=vpath, ffmpeg_bin=ffmpeg_bin)

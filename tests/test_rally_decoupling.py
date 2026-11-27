@@ -814,6 +814,111 @@ class TestRallyDecoupling(unittest.TestCase):
         self.assertGreater(cal_m[1], 15.0)
         self.assertGreater(cal_m[2], 13.0)
 
+    def test_high_clear_2s_gap_after_smash_not_split_by_single_pre_stillness(self):
+        """
+        Regression for 054 uid=20 (多拍20): a 2.02s high defensive lift after a strong stroke
+        where one court pauses briefly at t_next-0.85 (near stationary, far active) while
+        recovery follows at t_next-0.50 and strong rally exchange resumes must NOT truncate mid-rally.
+        """
+        from unittest.mock import patch
+        from badminton_cutter import extract_multi_shot_rallies, set_video_court_roi
+
+        peaks = [
+            (484.92, 2.33e7),
+            (485.40, 1.49e7),
+            (486.60, 3.99e7),
+            (486.97, 1.38e8),
+            (488.20, 4.73e7),
+            (489.06, 1.25e8),
+            (490.40, 4.94e7),
+            # 2.02s high defensive clear/lift before strong continuation
+            (492.42, 2.03e7),
+            (493.11, 5.53e7),
+            (493.96, 3.70e7),
+            (494.59, 5.82e7),
+            (496.04, 8.51e7),
+            (497.65, 4.58e7),
+            (499.67, 1.38e8),
+            (501.72, 2.11e7),
+            (502.71, 3.35e7),
+            (504.22, 5.04e7),
+            (504.60, 6.51e7),
+            (506.11, 6.55e7),
+        ]
+
+        vpath = "/dummy/left_wide_m20.mp4"
+        set_video_court_roi(vpath, {"calibrated": True, "layout": "left_wide", "active_scale": 0.78})
+
+        def mock_motion(cap, fps, t_sec, vpath=None, ffmpeg_bin=None):
+            if abs(t_sec - (492.42 - 0.85)) <= 0.15:
+                return (7.42, 10.42, 4.98, 1.41, 4.79)
+            if abs(t_sec - (492.42 - 0.50)) <= 0.15:
+                return (10.5, 11.0, 10.0, 0.8, 3.5)
+            return (12.0, 11.5, 12.5, 0.8, 4.0)
+
+        with patch("badminton_cutter.sample_instant_motion", side_effect=mock_motion):
+            rallies = extract_multi_shot_rallies(peaks, v_dur=600.0, min_hits=5, vpath=vpath)
+
+        self.assertEqual(len(rallies), 1)
+        self.assertLessEqual(rallies[0]["first_hit"], 485.0)
+        self.assertGreaterEqual(rallies[0]["last_hit"], 506.0)
+
+    def test_visual_split_does_not_eat_terminal_smashes_before_idle(self):
+        """
+        Regression for 054 uid=7 (多拍07): visual intermission splitting on wide courts must not
+        erode active terminal smashes via slow-walk over-triggering or -0.50s left dilation,
+        while still splitting when players remain genuinely idle afterward.
+        """
+        from unittest.mock import patch
+        from badminton_cutter import extract_multi_shot_rallies, set_video_court_roi
+
+        peaks = [
+            (191.52, 9.94e7),
+            (192.37, 1.58e7),
+            (194.04, 3.84e7),
+            (196.08, 2.46e7),
+            (197.15, 9.65e7),
+            (198.15, 3.97e7),
+            (199.57, 0.96e7),
+            (200.20, 2.18e7),
+            (200.75, 4.94e7),
+            (201.64, 9.31e7),
+            (202.17, 0.80e7),
+            (202.87, 1.18e7),
+            (203.92, 1.97e7),
+            (205.37, 3.80e7),
+            # Adjacent bleed during real intermission (~208.5..212.5)
+            (209.50, 1.10e7),
+            (211.40, 1.50e7),
+            # Next point starts
+            (213.44, 2.51e7),
+            (214.38, 4.83e7),
+            (215.54, 0.52e7),
+            (216.30, 1.18e7),
+            (217.48, 8.00e7),
+            (218.73, 1.06e7),
+            (220.83, 2.21e7),
+        ]
+
+        vpath = "/dummy/left_wide_m07.mp4"
+        set_video_court_roi(vpath, {"calibrated": True, "layout": "left_wide", "active_scale": 0.78})
+
+        def mock_motion(cap, fps, t_sec, vpath=None, ffmpeg_bin=None):
+            # Active defensive float around 200..204 (moderate 6.8..7.6) must NOT trigger slow-walk cut
+            if 200.0 <= t_sec <= 204.6:
+                return (7.10, 6.80, 7.40, 0.5, 1.8)
+            # Genuine dead-ball rest between points 7 and 8
+            if 208.5 <= t_sec <= 212.8:
+                return (4.90, 2.50, 5.20, 0.5, 2.4)
+            return (11.5, 11.0, 12.0, 0.6, 3.5)
+
+        with patch("badminton_cutter.sample_instant_motion", side_effect=mock_motion):
+            rallies = extract_multi_shot_rallies(peaks, v_dur=300.0, min_hits=5, vpath=vpath)
+
+        self.assertEqual(len(rallies), 2)
+        self.assertGreaterEqual(rallies[0]["last_hit"], 205.0)
+        self.assertGreaterEqual(rallies[1]["first_hit"], 213.0)
+
 
 if __name__ == "__main__":
     unittest.main()
