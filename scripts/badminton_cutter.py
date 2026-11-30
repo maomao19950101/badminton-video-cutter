@@ -56,7 +56,7 @@ from modes_handler import (
     PLAYER_QUADRANTS,
 )
 
-__version__ = "1.9.2"
+__version__ = "1.9.3"
 
 
 def resolve_ffmpeg_bin():
@@ -303,7 +303,7 @@ def calibrate_court_roi(cap, fps, dur, stable_start=0.0, unstable_end=None):
     if w_end - w_start < 15.0:
         return dict(DEFAULT_COURT_ROI)
 
-    pts = np.linspace(w_start, w_end, 24)
+    pts = np.linspace(w_start, w_end, 36)
     accum = None
     used = 0
     for pt in pts:
@@ -340,6 +340,7 @@ def calibrate_court_roi(cap, fps, dur, stable_start=0.0, unstable_end=None):
     near_left = float(np.mean(near_band[:, int(sw * 0.12):int(sw * 0.50)]))
     near_right = float(np.mean(near_band[:, int(sw * 0.50):int(sw * 0.88)]))
     near_main = float(np.mean(near_band[:, int(sw * 0.20):int(sw * 0.70)]))
+    near_valley_r = float(np.mean(near_band[:, int(sw * 0.76):int(sw * 0.88)]))
 
     valley_right_far = float(np.mean(far_band[:, int(sw * 0.70):int(sw * 0.80)]))
     valley_left_far = float(np.mean(far_band[:, int(sw * 0.16):int(sw * 0.26)]))
@@ -365,12 +366,19 @@ def calibrate_court_roi(cap, fps, dur, stable_start=0.0, unstable_end=None):
             "layout": "left_diagonal",
         }
     # Case 2: Wide baseline court slightly angled left (Court X=0.14..0.54 far, 0.16..0.72 near, far aisle divider ~0.70..0.80)
+    has_far_divider = (
+        valley_right_far <= 0.85 * max(1e-6, far_bridge_l, core_far)
+        and max(far_left, far_bridge_l) > 1.25 * max(1e-6, valley_right_far)
+    )
+    has_near_divider = (
+        far_bridge_l >= 0.85 * max(1e-6, far_center)
+        and near_valley_r <= 0.65 * max(1e-6, near_main)
+    )
     if (
         far_left >= 0.70 * max(1e-6, far_center)
         and far_bridge_l >= 0.65 * max(1e-6, far_center)
         and near_main > 2.5
-        and valley_right_far <= 0.80 * max(1e-6, core_far)
-        and far_left > 1.20 * max(1e-6, valley_right_far)
+        and (has_far_divider or has_near_divider)
     ):
         return {
             "far_y": (0.37, 0.53),
@@ -382,6 +390,7 @@ def calibrate_court_roi(cap, fps, dur, stable_start=0.0, unstable_end=None):
             "border_b": 0.86,
             "top_h": 0.18,
             "active_scale": 0.78,
+            "far_scale": 0.52,
             "calibrated": True,
             "layout": "left_wide",
         }
@@ -576,6 +585,7 @@ def check_clip_is_real_play(cap, fps, s_cut, e_cut, min_dur=5.0, r_peaks=None, s
 
     roi_cfg = _COURT_ROI_REGISTRY.get(vpath) or (_COURT_ROI_REGISTRY.get(id(cap)) if cap is not None else None)
     act_s = float(roi_cfg.get("active_scale", 1.0)) if roi_cfg else 1.0
+    far_s = float(roi_cfg.get("far_scale", act_s)) if roi_cfg else act_s
 
     # Handheld mount/unmount camera shake
     if top_d_max > 9.0 and avg_our < 6.0:
@@ -617,7 +627,7 @@ def check_clip_is_real_play(cap, fps, s_cut, e_cut, min_dur=5.0, r_peaks=None, s
             return False
 
     # Far court dormant (players standing around waiting, drinking water, changing balls)
-    if avg_far < 5.5 * act_s and max_far < 8.5 * act_s:
+    if avg_far < 5.5 * far_s and max_far < 8.5 * far_s:
         return False
     # Near court dormant: In badminton doubles, near court players MUST exhibit active footwork!
     # If near court maximum motion never reached active footwork threshold, near players never hit a ball.

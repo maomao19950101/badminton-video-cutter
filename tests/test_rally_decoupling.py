@@ -919,6 +919,61 @@ class TestRallyDecoupling(unittest.TestCase):
         self.assertGreaterEqual(rallies[0]["last_hit"], 205.0)
         self.assertGreaterEqual(rallies[1]["first_hit"], 213.0)
 
+    def test_left_wide_calibration_with_right_far_bleed_and_dark_jersey_far_scale(self):
+        """
+        Regression for 1123 051/053:
+        1) calibrate_court_roi must detect left_wide via foreground right-aisle divider
+           even when an adjacent far-right court is active in background.
+        2) left_wide far_scale preserves dark-jersey rallies with active near footwork
+           while continuing to reject genuine dead-ball rest intervals.
+        """
+        import numpy as np
+        from unittest.mock import patch
+        from badminton_cutter import calibrate_court_roi, check_clip_is_real_play, set_video_court_roi
+
+        class FakeCap:
+            def __init__(self, f1, f2):
+                self.frames = [f1, f2]
+                self.idx = 0
+            def set(self, *args):
+                self.idx = 0
+            def grab(self):
+                return True
+            def read(self):
+                f = self.frames[min(self.idx, 1)]
+                self.idx += 1
+                return True, f
+
+        f1 = np.zeros((360, 640, 3), dtype=np.uint8)
+        f2 = f1.copy()
+        # Left-wide far court active (X=0.22..0.54, Y=0.38..0.53) + active right adjacent far court (X=0.70..0.85)
+        f2[138:188, 140:345] = 28
+        f2[142:184, 448:544] = 26
+        # Near court active across [0.22..0.72] with foreground right aisle [0.76..0.88] quiet
+        f2[200:305, 140:460] = 35
+        roi = calibrate_court_roi(FakeCap(f1, f2), 30.0, 60.0)
+        self.assertTrue(roi["calibrated"])
+        self.assertEqual(roi["layout"], "left_wide")
+        self.assertLess(roi.get("far_scale", 1.0), 0.70)
+
+        vpath = "/dummy/left_wide_dark_jersey.mp4"
+        set_video_court_roi(vpath, roi)
+        peaks = [(10.0 + i * 0.9, 2.0e7) for i in range(10)]
+
+        # Dark-jersey far play (far=3.5/4.7) with explosive near court movement -> must PASS
+        def mock_dark_far(cap, fps, t_sec, vpath=None, ffmpeg_bin=None):
+            return (9.8, 3.5, 15.1, 0.8, 8.0)
+
+        with patch("badminton_cutter.sample_instant_motion", side_effect=mock_dark_far):
+            self.assertTrue(check_clip_is_real_play("dummy", 30.0, 9.25, 19.35, r_peaks=peaks, vpath=vpath))
+
+        # Dead-ball rest (far=2.5/2.5, near=6.0) -> must still REJECT
+        def mock_rest(cap, fps, t_sec, vpath=None, ffmpeg_bin=None):
+            return (4.5, 2.5, 6.0, 0.5, 12.0)
+
+        with patch("badminton_cutter.sample_instant_motion", side_effect=mock_rest):
+            self.assertFalse(check_clip_is_real_play("dummy", 30.0, 9.25, 19.35, r_peaks=peaks, vpath=vpath))
+
 
 if __name__ == "__main__":
     unittest.main()
