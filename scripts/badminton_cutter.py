@@ -56,7 +56,7 @@ from modes_handler import (
     PLAYER_QUADRANTS,
 )
 
-__version__ = "1.9.3"
+__version__ = "1.9.4"
 
 
 def resolve_ffmpeg_bin():
@@ -317,7 +317,12 @@ def calibrate_court_roi(cap, fps, dur, stable_start=0.0, unstable_end=None):
         g1 = cv2.cvtColor(cv2.resize(f1, (640, 360)), cv2.COLOR_BGR2GRAY)
         g2 = cv2.cvtColor(cv2.resize(f2, (640, 360)), cv2.COLOR_BGR2GRAY)
         diff = cv2.absdiff(g1, g2).astype(np.float32)
-        if float(np.mean(diff[:65, :])) > 7.5 or float(np.mean(diff)) < 1.8:
+        if (
+            float(np.mean(diff[:65, :])) > 7.5
+            or float(np.mean(diff)) < 1.8
+            or float(np.mean(diff)) > 13.5
+            or float(np.mean(diff[130:, :64])) > 13.5
+        ):
             continue
         diff[diff < 12.0] = 0.0
         accum = diff if accum is None else (accum + diff)
@@ -371,14 +376,24 @@ def calibrate_court_roi(cap, fps, dur, stable_start=0.0, unstable_end=None):
         and max(far_left, far_bridge_l) > 1.25 * max(1e-6, valley_right_far)
     )
     has_near_divider = (
-        far_bridge_l >= 0.85 * max(1e-6, far_center)
+        far_bridge_l >= 0.72 * max(1e-6, far_center)
         and near_valley_r <= 0.65 * max(1e-6, near_main)
     )
     if (
-        far_left >= 0.70 * max(1e-6, far_center)
-        and far_bridge_l >= 0.65 * max(1e-6, far_center)
-        and near_main > 2.5
-        and (has_far_divider or has_near_divider)
+        near_main > 2.5
+        and (
+            (
+                far_left >= 0.70 * max(1e-6, far_center)
+                and far_bridge_l >= 0.65 * max(1e-6, far_center)
+                and (has_far_divider or has_near_divider)
+            )
+            or (
+                far_left >= 0.55 * max(1e-6, far_center)
+                and far_bridge_l >= 0.72 * max(1e-6, far_center)
+                and has_far_divider
+                and has_near_divider
+            )
+        )
     ):
         return {
             "far_y": (0.37, 0.53),

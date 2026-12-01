@@ -2,7 +2,7 @@
 name: badminton-video-cutter
 description: 剪辑固定机位、有现场音轨的羽毛球比赛录像。提取多拍与接发短分候选，先分析时间轴、复核切点，再导出片段或合集；也支持估算分局、比例裁剪和本地剪辑工作台。支持 MP4、MOV、MKV 和 TS。
 metadata:
-  version: "1.9.3"
+  version: "1.9.4"
 ---
 
 # 羽毛球比赛视频剪辑

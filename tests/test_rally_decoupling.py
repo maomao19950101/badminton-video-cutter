@@ -974,6 +974,52 @@ class TestRallyDecoupling(unittest.TestCase):
         with patch("badminton_cutter.sample_instant_motion", side_effect=mock_rest):
             self.assertFalse(check_clip_is_real_play("dummy", 30.0, 9.25, 19.35, r_peaks=peaks, vpath=vpath))
 
+    def test_left_wide_calibration_ignores_walker_occlusion_and_adjacent_net_bleed(self):
+        """
+        Regression for 1130 058/059:
+        1) calibrate_court_roi drops close-up left-edge walker occlusion frames so they
+           do not distort far/near aisle valleys.
+        2) calibrate_court_roi still detects left_wide when adjacent far-right court
+           margin inflates far_center (`far_left >= 0.55 * far_center` and `far_bridge_l >= 0.72 * far_center`)
+           as long as both far and near right dividers remain clearly present.
+        """
+        import numpy as np
+        from badminton_cutter import calibrate_court_roi
+
+        f_base = np.zeros((360, 640, 3), dtype=np.uint8)
+        f_play = f_base.copy()
+        # Far-left play peaking in bridge [0.28..0.54], slight adjacent right-net edge around 0.52..0.57,
+        # far divider quiet at 0.70..0.80, near divider quiet at 0.76..0.88
+        f_play[138:188, 178:365] = 32
+        f_play[138:188, 115:178] = 16
+        f_play[200:305, 130:450] = 35
+
+        f_occlude = f_base.copy()
+        # Bystander walking right past left lens edge
+        f_occlude[80:355, 0:95] = 120
+
+        class MixedWalkerCap:
+            def __init__(self):
+                self.pair_idx = 0
+                self.read_idx = 0
+            def set(self, prop, val):
+                self.pair_idx = int(val)
+                self.read_idx = 0
+            def grab(self):
+                return True
+            def read(self):
+                if self.read_idx == 0:
+                    self.read_idx = 1
+                    return True, f_base
+                # Inject 2 close-up walker occlusion samples among normal rally samples
+                if self.pair_idx in (120, 480):
+                    return True, f_occlude
+                return True, f_play
+
+        roi = calibrate_court_roi(MixedWalkerCap(), 30.0, 60.0)
+        self.assertTrue(roi["calibrated"])
+        self.assertEqual(roi["layout"], "left_wide")
+
 
 if __name__ == "__main__":
     unittest.main()
